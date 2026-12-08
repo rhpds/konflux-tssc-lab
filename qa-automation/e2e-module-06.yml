@@ -118,14 +118,19 @@
           - "appstudio.openshift.io/application={{ application_name }}"
       register: r_snapshots
 
-    - name: Fail if no Snapshots found
-      ansible.builtin.fail:
-        msg: "No Snapshots found — Module 5 may not have completed"
-      when: r_snapshots.resources | length == 0
-
-    - name: Get latest Snapshot
+    # Release the merged build: the newest push Snapshot that passed integration
+    # tests. The newest Snapshot overall can be a merge-request build or the
+    # unsigned test image from Module 5.
+    - name: Get latest passing push Snapshot
       ansible.builtin.set_fact:
-        _latest_snapshot: "{{ r_snapshots.resources | sort(attribute='metadata.creationTimestamp') | last }}"
+        _latest_snapshot: >-
+          {{ r_snapshots.resources | konflux_pick_snapshot(state='passed', event_type='push')
+             or r_snapshots.resources | konflux_pick_snapshot(state='passed') }}
+
+    - name: Fail if no passing Snapshot found
+      ansible.builtin.fail:
+        msg: "No passing Snapshot found — Module 5 may not have completed"
+      when: not _latest_snapshot
 
     - name: Extract merged MR build digest from Snapshot
       ansible.builtin.set_fact:

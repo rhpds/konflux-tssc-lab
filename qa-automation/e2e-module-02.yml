@@ -496,7 +496,10 @@
     # Step 7: Wait for 1 build pipeline to succeed
     # =========================================================================
 
-    - name: Get build pipelines
+    # Re-list on every attempt. Under load, duplicate merge-request events cancel
+    # each other and the newest run changes while we wait, so never pin a run
+    # by name before it has finished.
+    - name: Wait for build pipeline to finish
       kubernetes.core.k8s_info:
         host: "{{ _k8s_host | default(omit, true) }}"
         api_key: "{{ _k8s_api_key | default(omit, true) }}"
@@ -506,34 +509,72 @@
         namespace: "{{ _tenant_user }}-tenant"
         label_selectors:
           - "appstudio.openshift.io/component={{ component_name }}"
+          - "pipelines.appstudio.openshift.io/type=build"
       register: r_build_pipelines
-
-    - name: Get latest build pipeline
-      ansible.builtin.set_fact:
-        _build_pipeline: "{{ r_build_pipelines.resources | sort(attribute='metadata.creationTimestamp') | last }}"
-
-    - name: Wait for build pipeline to succeed
-      kubernetes.core.k8s_info:
-        host: "{{ _k8s_host | default(omit, true) }}"
-        api_key: "{{ _k8s_api_key | default(omit, true) }}"
-        validate_certs: "{{ _k8s_validate_certs }}"
-        api_version: tekton.dev/v1
-        kind: PipelineRun
-        namespace: "{{ _tenant_user }}-tenant"
-        name: "{{ _build_pipeline.metadata.name }}"
-      register: r_build_status
-      until:
-        - r_build_status.resources[0].status.conditions is defined
-        - r_build_status.resources[0].status.conditions | selectattr('type', 'equalto', 'Succeeded') | list | length > 0
-        - r_build_status.resources[0].status.conditions | selectattr('type', 'equalto', 'Succeeded') | selectattr('status', 'equalto', 'True') | list | length > 0
-      retries: 120
+      until: >-
+        (r_build_pipelines.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
+        or (r_build_pipelines.resources | konflux_only_cancelled)
+      retries: 150
       delay: 10
+      ignore_errors: true
+
+    - name: Re-trigger the build if every PipelineRun was cancelled
+      when: r_build_pipelines.resources | default([]) | konflux_only_cancelled
+      block:
+        - name: Close MR to re-trigger build
+          ansible.builtin.uri:
+            url: "{{ _gitlab_url }}/api/v4/projects/{{ _gitlab_project_id }}/merge_requests/{{ _mr_iid }}?state_event=close"
+            method: PUT
+            headers:
+              PRIVATE-TOKEN: "{{ _tenant_gitlab_pat }}"
+            status_code: [200]
+
+        - name: Reopen MR to re-trigger build
+          ansible.builtin.uri:
+            url: "{{ _gitlab_url }}/api/v4/projects/{{ _gitlab_project_id }}/merge_requests/{{ _mr_iid }}?state_event=reopen"
+            method: PUT
+            headers:
+              PRIVATE-TOKEN: "{{ _tenant_gitlab_pat }}"
+            status_code: [200]
+
+        - name: Wait for re-triggered build pipeline to finish
+          kubernetes.core.k8s_info:
+            host: "{{ _k8s_host | default(omit, true) }}"
+            api_key: "{{ _k8s_api_key | default(omit, true) }}"
+            validate_certs: "{{ _k8s_validate_certs }}"
+            api_version: tekton.dev/v1
+            kind: PipelineRun
+            namespace: "{{ _tenant_user }}-tenant"
+            label_selectors:
+              - "appstudio.openshift.io/component={{ component_name }}"
+              - "pipelines.appstudio.openshift.io/type=build"
+          register: r_build_pipelines
+          until: (r_build_pipelines.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
+          retries: 150
+          delay: 10
+          ignore_errors: true
+
+    - name: Select build pipeline
+      ansible.builtin.set_fact:
+        _build_pipeline: "{{ r_build_pipelines.resources | default([]) | konflux_pick_run }}"
+
+    - name: Fail if build pipeline did not succeed
+      ansible.builtin.fail:
+        msg: >-
+          {% if r_build_pipelines.resources | default([]) | konflux_only_cancelled %}Every build PipelineRun for {{ component_name }} was cancelled.
+          {% elif not _build_pipeline %}No build PipelineRun for {{ component_name }} finished in time.
+          {% else %}Build PipelineRun did not succeed: {{ _build_pipeline | konflux_run_message }}{% endif %}
+      when: (_build_pipeline | konflux_run_state) != 'succeeded'
+
+    - name: Record build commit
+      ansible.builtin.set_fact:
+        _build_sha: "{{ (_build_pipeline.metadata.labels | default({})).get('pipelinesascode.tekton.dev/sha', '') }}"
 
     # =========================================================================
-    # Step 8: Wait for 1 integration test to succeed
+    # Step 8: Wait for the integration test of that build to succeed
     # =========================================================================
 
-    - name: Wait for integration test pipeline to exist
+    - name: Wait for integration test to finish
       kubernetes.core.k8s_info:
         host: "{{ _k8s_host | default(omit, true) }}"
         api_key: "{{ _k8s_api_key | default(omit, true) }}"
@@ -541,34 +582,26 @@
         api_version: tekton.dev/v1
         kind: PipelineRun
         namespace: "{{ _tenant_user }}-tenant"
-        label_selectors:
-          - "appstudio.openshift.io/application={{ application_name }}"
-          - "test.appstudio.openshift.io/scenario={{ application_name }}-enterprise-contract"
+        label_selectors: >-
+          {{ ['appstudio.openshift.io/application=' ~ application_name,
+              'test.appstudio.openshift.io/scenario=' ~ application_name ~ '-enterprise-contract']
+             + (['pac.test.appstudio.openshift.io/sha=' ~ _build_sha] if _build_sha else []) }}
       register: r_integration_tests
-      until: r_integration_tests.resources | length > 0
-      retries: 30
+      until: (r_integration_tests.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
+      retries: 90
       delay: 10
+      ignore_errors: true
 
-    - name: Get latest integration test pipeline
+    - name: Select integration test pipeline
       ansible.builtin.set_fact:
-        _integration_test_pipeline: "{{ r_integration_tests.resources | sort(attribute='metadata.creationTimestamp') | last }}"
+        _integration_test_pipeline: "{{ r_integration_tests.resources | default([]) | konflux_pick_run }}"
 
-    - name: Wait for integration test to succeed
-      kubernetes.core.k8s_info:
-        host: "{{ _k8s_host | default(omit, true) }}"
-        api_key: "{{ _k8s_api_key | default(omit, true) }}"
-        validate_certs: "{{ _k8s_validate_certs }}"
-        api_version: tekton.dev/v1
-        kind: PipelineRun
-        namespace: "{{ _tenant_user }}-tenant"
-        name: "{{ _integration_test_pipeline.metadata.name }}"
-      register: r_integration_test_status
-      until:
-        - r_integration_test_status.resources[0].status.conditions is defined
-        - r_integration_test_status.resources[0].status.conditions | selectattr('type', 'equalto', 'Succeeded') | list | length > 0
-        - r_integration_test_status.resources[0].status.conditions | selectattr('type', 'equalto', 'Succeeded') | selectattr('status', 'equalto', 'True') | list | length > 0
-      retries: 60
-      delay: 10
+    - name: Fail if integration test did not succeed
+      ansible.builtin.fail:
+        msg: >-
+          {% if not _integration_test_pipeline %}No integration test PipelineRun finished in time for commit {{ _build_sha | default('unknown', true) }}.
+          {% else %}Integration test did not succeed: {{ _integration_test_pipeline | konflux_run_message }}{% endif %}
+      when: (_integration_test_pipeline | konflux_run_state) != 'succeeded'
 
     # =========================================================================
     # Step 9: Cleanup - Delete all PipelineRuns
