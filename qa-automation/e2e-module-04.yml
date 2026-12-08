@@ -115,14 +115,14 @@
           - "pipelinesascode.tekton.dev/event-type=push"
       register: r_pipelineruns
 
-    - name: Fail if no on-push PipelineRun found
-      ansible.builtin.fail:
-        msg: "No on-push PipelineRun found — Module 3 may not have completed"
-      when: r_pipelineruns.resources | length == 0
-
-    - name: Get latest PipelineRun
+    - name: Get latest successful on-push PipelineRun
       ansible.builtin.set_fact:
-        _latest_pipelinerun: "{{ r_pipelineruns.resources | sort(attribute='metadata.creationTimestamp') | last }}"
+        _latest_pipelinerun: "{{ r_pipelineruns.resources | konflux_pick_run('succeeded') }}"
+
+    - name: Fail if no successful on-push PipelineRun found
+      ansible.builtin.fail:
+        msg: "No successful on-push PipelineRun found — Module 3 may not have completed"
+      when: not _latest_pipelinerun
 
     - name: Extract IMAGE_DIGEST
       ansible.builtin.set_fact:
@@ -281,13 +281,17 @@
         msg: "No attestations found for image"
       when: _attestation_count | int == 0
 
-    - name: Extract SLSA provenance (try both v0.2 and v1)
+    # cosign returns attestations in no guaranteed order and the image also
+    # carries an SPDX SBOM attestation, so select provenance by predicateType
+    # instead of assuming the first entry.
+    - name: Extract SLSA provenance attestation
       ansible.builtin.set_fact:
-        _slsa_attestations: "{{ _attestations | selectattr('payload', 'defined') | list }}"
+        _slsa_payload: "{{ _attestations | konflux_slsa_provenance }}"
 
-    - name: Decode and check first SLSA attestation
-      ansible.builtin.set_fact:
-        _slsa_payload: "{{ (_slsa_attestations[0].payload | b64decode | from_json) }}"
+    - name: Fail if no SLSA provenance attestation found
+      ansible.builtin.fail:
+        msg: "No SLSA provenance attestation found among {{ _attestation_count }} attestations"
+      when: not _slsa_payload
 
     - name: Verify SLSA predicate type
       ansible.builtin.set_fact:
@@ -327,8 +331,10 @@
 
     - name: Verify repo URL matches
       ansible.builtin.fail:
-        msg: "SLSA attestation repo URL does not match expected GitLab repo"
-      when: _expected_repo_url not in _attestation_repo
+        msg: >-
+          SLSA attestation repo URL {{ _attestation_repo | default('<not found>') }}
+          does not match expected GitLab repo {{ _expected_repo_url }}
+      when: _attestation_repo is not defined or _expected_repo_url not in _attestation_repo
 
     # =========================================================================
     # Step 6: Verify Rekor transparency log entry

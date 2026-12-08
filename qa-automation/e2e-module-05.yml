@@ -140,14 +140,14 @@
           - "pipelinesascode.tekton.dev/event-type=push"
       register: r_pipelineruns
 
-    - name: Fail if no on-push PipelineRun found
-      ansible.builtin.fail:
-        msg: "No on-push PipelineRun found — Module 3 may not have completed"
-      when: r_pipelineruns.resources | length == 0
-
-    - name: Get latest PipelineRun
+    - name: Get latest successful on-push PipelineRun
       ansible.builtin.set_fact:
-        _latest_pipelinerun: "{{ r_pipelineruns.resources | sort(attribute='metadata.creationTimestamp') | last }}"
+        _latest_pipelinerun: "{{ r_pipelineruns.resources | konflux_pick_run('succeeded') }}"
+
+    - name: Fail if no successful on-push PipelineRun found
+      ansible.builtin.fail:
+        msg: "No successful on-push PipelineRun found — Module 3 may not have completed"
+      when: not _latest_pipelinerun
 
     - name: Extract IMAGE_DIGEST
       ansible.builtin.set_fact:
@@ -294,15 +294,25 @@
         label_selectors:
           - "appstudio.openshift.io/application={{ application_name }}"
       register: r_snapshots
+      # Wait for the Snapshot that contains the merged build's image. Duplicate
+      # merge-request events can create newer Snapshots whose tests are still
+      # running, so "the newest Snapshot" is not necessarily the one to check.
+      until: >-
+        (r_snapshots.resources
+         | konflux_pick_snapshot(_image_digest)
+         | konflux_snapshot_state) in ['passed', 'failed']
+      retries: 60
+      delay: 10
+      ignore_errors: true
 
-    - name: Fail if no Snapshots found
-      ansible.builtin.fail:
-        msg: "No Snapshots found for application {{ application_name }}"
-      when: r_snapshots.resources | length == 0
-
-    - name: Get latest Snapshot
+    - name: Get Snapshot for the merged build
       ansible.builtin.set_fact:
-        _latest_snapshot: "{{ r_snapshots.resources | sort(attribute='metadata.creationTimestamp') | last }}"
+        _latest_snapshot: "{{ r_snapshots.resources | default([]) | konflux_pick_snapshot(_image_digest) }}"
+
+    - name: Fail if no Snapshot found for the merged build
+      ansible.builtin.fail:
+        msg: "No Snapshot for application {{ application_name }} contains image {{ _image_digest }}"
+      when: not _latest_snapshot
 
     # =========================================================================
     # Step 4: Verify IntegrationTestScenario exists
@@ -327,18 +337,12 @@
     # Step 5: Verify Snapshot has passing status
     # =========================================================================
 
-    - name: Check Snapshot conditions
-      ansible.builtin.set_fact:
-        _snapshot_conditions: "{{ _latest_snapshot.status.conditions }}"
-
-    - name: Find AppStudioIntegrationStatus condition
-      ansible.builtin.set_fact:
-        _integration_condition: "{{ _snapshot_conditions | selectattr('type', 'equalto', 'AppStudioIntegrationStatus') | first }}"
-
     - name: Fail if integration did not pass
       ansible.builtin.fail:
-        msg: "Snapshot does not have passing AppStudioIntegrationStatus"
-      when: _integration_condition.status != 'True'
+        msg: >-
+          Snapshot {{ _latest_snapshot.metadata.name }} integration state is
+          {{ _latest_snapshot | konflux_snapshot_state }}, expected passed
+      when: (_latest_snapshot | konflux_snapshot_state) != 'passed'
 
     # =========================================================================
     # Step 6: Test policy failure with unsigned image
