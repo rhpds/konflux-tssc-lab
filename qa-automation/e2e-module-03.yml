@@ -308,20 +308,29 @@
             namespace: "{{ _tenant_user }}-tenant"
             label_selectors: >-
               {{ ['appstudio.openshift.io/component=' ~ component_name, 'pipelinesascode.tekton.dev/event-type=Merge_Request', 'pipelines.appstudio.openshift.io/type=build'] + (['pipelinesascode.tekton.dev/sha=' ~ _commit_sha] if _commit_sha else []) }}
-          register: r_pr_pipelineruns
-          until: (r_pr_pipelineruns.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
+          register: r_pr_pipelineruns_retry
+          until: (r_pr_pipelineruns_retry.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
           retries: 120
           delay: 15
           ignore_errors: true
 
+    # A skipped task that uses `register` still overwrites the variable, so the
+    # re-trigger wait registers r_pr_pipelineruns_retry and the result is chosen here.
+    - name: Collect on-pull-request PipelineRun results
+      ansible.builtin.set_fact:
+        _pr_runs: >-
+          {{ (r_pr_pipelineruns_retry.resources | default([]))
+             if (r_pr_pipelineruns_retry is defined and r_pr_pipelineruns_retry is not skipped)
+             else (r_pr_pipelineruns.resources | default([])) }}
+
     - name: Select on-pull-request PipelineRun
       ansible.builtin.set_fact:
-        _pr_pipelinerun: "{{ r_pr_pipelineruns.resources | default([]) | konflux_pick_run }}"
+        _pr_pipelinerun: "{{ _pr_runs | konflux_pick_run }}"
 
     - name: Fail if on-pull-request PipelineRun did not succeed
       ansible.builtin.fail:
         msg: >-
-          {% if r_pr_pipelineruns.resources | default([]) | konflux_only_cancelled %}Every on-pull-request PipelineRun for commit {{ _commit_sha }} was cancelled.
+          {% if _pr_runs | konflux_only_cancelled %}Every on-pull-request PipelineRun for commit {{ _commit_sha }} was cancelled.
           {% elif not _pr_pipelinerun %}No on-pull-request PipelineRun for commit {{ _commit_sha }} finished in time.
           {% else %}on-pull-request PipelineRun did not succeed: {{ _pr_pipelinerun | konflux_run_message }}{% endif %}
       when: (_pr_pipelinerun | konflux_run_state) != 'succeeded'
