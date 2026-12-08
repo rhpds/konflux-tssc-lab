@@ -548,20 +548,29 @@
             label_selectors:
               - "appstudio.openshift.io/component={{ component_name }}"
               - "pipelines.appstudio.openshift.io/type=build"
-          register: r_build_pipelines
-          until: (r_build_pipelines.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
+          register: r_build_pipelines_retry
+          until: (r_build_pipelines_retry.resources | konflux_pick_run | konflux_run_state) in ['succeeded', 'failed']
           retries: 150
           delay: 10
           ignore_errors: true
 
+    # A skipped task that uses `register` still overwrites the variable, so the
+    # re-trigger wait registers r_build_pipelines_retry and the result is chosen here.
+    - name: Collect build pipeline results
+      ansible.builtin.set_fact:
+        _build_runs: >-
+          {{ (r_build_pipelines_retry.resources | default([]))
+             if (r_build_pipelines_retry is defined and r_build_pipelines_retry is not skipped)
+             else (r_build_pipelines.resources | default([])) }}
+
     - name: Select build pipeline
       ansible.builtin.set_fact:
-        _build_pipeline: "{{ r_build_pipelines.resources | default([]) | konflux_pick_run }}"
+        _build_pipeline: "{{ _build_runs | konflux_pick_run }}"
 
     - name: Fail if build pipeline did not succeed
       ansible.builtin.fail:
         msg: >-
-          {% if r_build_pipelines.resources | default([]) | konflux_only_cancelled %}Every build PipelineRun for {{ component_name }} was cancelled.
+          {% if _build_runs | konflux_only_cancelled %}Every build PipelineRun for {{ component_name }} was cancelled.
           {% elif not _build_pipeline %}No build PipelineRun for {{ component_name }} finished in time.
           {% else %}Build PipelineRun did not succeed: {{ _build_pipeline | konflux_run_message }}{% endif %}
       when: (_build_pipeline | konflux_run_state) != 'succeeded'
