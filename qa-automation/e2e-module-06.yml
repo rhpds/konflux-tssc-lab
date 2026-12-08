@@ -342,7 +342,9 @@
         api_version: route.openshift.io/v1
         kind: Route
         namespace: tsf-tas
-        name: tuf
+        # The TAS operator names the route tuf-<suffix>; match by label like Module 4.
+        label_selectors:
+          - app.kubernetes.io/component=tuf
       register: r_tuf_route
 
     - name: Set TAS TUF URL
